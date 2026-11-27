@@ -16,6 +16,8 @@ import { htmlCupom } from "../imprimir-navegador.js";
 // ----------------------------------------------------------------- Motoboys
 // Período do relatório (fica lembrado enquanto o painel está aberto).
 let perMb = { tipo: "hoje", de: "", ate: "" };
+let perNf = { tipo: "hoje", de: "", ate: "" }; // período das notas fiscais (Ajustes > Nota fiscal)
+let cacheNf = null;
 const periodoDe = (perMb) => {
   const d = new Date(), h = hoje(), dia = (n) => hoje(new Date(d.getFullYear(), d.getMonth(), d.getDate() + n).getTime());
   const mes = (n) => { const a = new Date(d.getFullYear(), d.getMonth() + n, 1), b = new Date(d.getFullYear(), d.getMonth() + n + 1, 0); return [hoje(a.getTime()), hoje(b.getTime())]; };
@@ -591,10 +593,34 @@ export function abaAjustes(el) {
       <label class="opt"><input type="checkbox" id="fEmit" ${f.emitir ? "checked" : ""}><span>Perguntar, ao fechar cada conta, se emite o cupom fiscal (NFC-e) <small>(só emite quando quem recebe escolher "Emitir cupom fiscal"; o agente de impressão do caixa envia ao Focus NFe e imprime o cupom com QR code. Em "Homologação" a nota é de teste, sem valor fiscal)</small></span></label>
       ${f.emitir && f.ambiente !== "producao" ? `<p class="muted pq">⚠️ Emissão ligada em <b>HOMOLOGAÇÃO</b>: as notas são de teste. Para valer, troque o ambiente para Produção quando o contador liberar.</p>` : ""}
       <button class="btn pri" id="salvarFiscal">Salvar dados fiscais</button>
-      <div class="grp">Notas de hoje</div>
+      <div class="grp" id="notasTitulo">Notas de hoje</div>
+      <div id="notasBarra"></div>
       <div id="notasResumo"></div>
       <div id="notasHoje"></div>`;
-    const notas = D.pagamentos.filter((p) => p.nfce && p.nfce.status !== "nenhuma" && (p.nfce.status !== "pendente" || (f.emitir && p.criadoEm >= (f.emitirDesde || Infinity))));
+    // Notas de qualquer período: hoje (ao vivo) ou dias anteriores (consulta no banco).
+    const dmy = (d) => String(d || "").split("-").reverse().join("/");
+    const desenharNotas = () => {
+      const [ini, fim] = periodoDe(perNf);
+      const ehHoje = perNf.tipo === "hoje";
+      const abas = [["hoje", "Hoje"], ["ontem", "Ontem"], ["semana", "7 dias"], ["mes", "Este mês"], ["mespassado", "Mês passado"], ["outro", "Escolher datas"]];
+      $("#notasTitulo", el).textContent = ehHoje ? "Notas de hoje" : ini === fim ? `Notas de ${dmy(ini)}` : `Notas de ${dmy(ini)} a ${dmy(fim)}`;
+      $("#notasBarra", el).innerHTML = `<div class="chips" style="flex-wrap:wrap">${abas.map(([v, l]) => `<button class="chip ${perNf.tipo === v ? "on" : ""}" data-nper="${v}">${l}</button>`).join("")}</div>
+        ${perNf.tipo === "outro" ? `<div class="linha-btn wrap"><input class="in" type="date" id="nfDe" value="${esc(ini)}" aria-label="De"><input class="in" type="date" id="nfAte" value="${esc(fim)}" aria-label="Até"></div>` : ""}`;
+      $$("[data-nper]", el).forEach((b) => (b.onclick = () => { perNf.tipo = b.dataset.nper; cacheNf = null; desenharNotas(); }));
+      $("#nfDe", el) && ($("#nfDe", el).onchange = (e) => { perNf.de = e.target.value; cacheNf = null; desenharNotas(); });
+      $("#nfAte", el) && ($("#nfAte", el).onchange = (e) => { perNf.ate = e.target.value; cacheNf = null; desenharNotas(); });
+      if (ehHoje) return mostrarNotas(D.pagamentos, "hoje");
+      const chave = `${ini}|${fim}`;
+      if (cacheNf?.chave === chave) return mostrarNotas(cacheNf.lista, "período");
+      $("#notasResumo", el).innerHTML = "";
+      $("#notasHoje", el).innerHTML = `<p class="muted">Carregando as notas…</p>`;
+      store.consultar("pagamentos", [["dia", ">=", ini], ["dia", "<=", fim]]).then((lista) => {
+        cacheNf = { chave, lista };
+        if ($("#notasHoje", el)) mostrarNotas(lista, "período");
+      }).catch((e) => { if ($("#notasHoje", el)) $("#notasHoje", el).innerHTML = `<p class="vazio">Não deu para buscar as notas: ${esc(e.message)}</p>`; });
+    };
+    const mostrarNotas = (todos, quando) => {
+    const notas = todos.filter((p) => p.nfce && p.nfce.status !== "nenhuma" && (p.nfce.status !== "pendente" || (f.emitir && p.criadoEm >= (f.emitirDesde || Infinity))));
     // Soma automática do dia: cupons autorizados (quantidade e valor) e por forma de pagamento (o troco sai do dinheiro).
     const autor = notas.filter((p) => p.nfce.status === "autorizado");
     const por = {};
@@ -609,29 +635,31 @@ export function abaAjustes(el) {
     }
     const soma = (l) => l.reduce((t, p) => t + (Number(p.total) || 0), 0);
     const cont = (st) => notas.filter((p) => p.nfce.status === st);
-    const semNota = D.pagamentos.filter((p) => !p.nfce || p.nfce.status === "nenhuma");
+    const semNota = todos.filter((p) => !p.nfce || p.nfce.status === "nenhuma");
     const linha = (nome, qtd, valor, extra = "") => `<div class="cl"><div class="n"><b>${esc(nome)}</b>${extra ? `<small>${extra}</small>` : ""}</div><div class="v">${qtd} · ${brl(valor)}</div></div>`;
     const aguard = notas.filter((p) => ["pendente", "enviando", "cancelar"].includes(p.nfce.status));
     $("#notasResumo", el).innerHTML = `<div class="resumo-notas">
       ${linha("Cupons emitidos (autorizados)", `${autor.length} ${autor.length === 1 ? "cupom" : "cupons"}`, soma(autor))}
       ${Object.entries(por).sort((a, b) => b[1].valor - a[1].valor).map(([forma, a]) => linha(`↳ ${forma}`, `${a.qtd} ${a.qtd === 1 ? "cupom" : "cupons"}`, a.valor)).join("")}
-      ${Object.keys(por).length > 1 ? `<small class="muted pq">Conta paga em duas formas entra nas duas linhas (a soma das formas = total dos cupons).</small>` : ""}
+      ${autor.some((p) => (p.pagamentos || []).length > 1) ? `<small class="muted pq">Conta paga em duas formas entra nas duas linhas (a soma das formas = total dos cupons).</small>` : ""}
       ${aguard.length ? linha("Aguardando / enviando", aguard.length, soma(aguard)) : ""}
       ${cont("erro").length ? linha("Com ERRO (tentar de novo)", cont("erro").length, soma(cont("erro")), "Clique em \"Tentar de novo\" abaixo") : ""}
       ${cont("cancelado").length ? linha("Canceladas", cont("cancelado").length, soma(cont("cancelado"))) : ""}
-      ${linha("Vendas de hoje SEM cupom", semNota.length, soma(semNota), "Escolheram \"Não emitir\"")}
+      ${linha(quando === "hoje" ? "Vendas de hoje SEM cupom" : "Vendas SEM cupom no período", semNota.length, soma(semNota), "Escolheram \"Não emitir\"")}
     </div>`;
     const rot = { pendente: "aguardando", enviando: "enviando…", autorizado: "autorizada ✓", erro: "ERRO", cancelar: "cancelando…", cancelado: "cancelada" };
     $("#notasHoje", el).innerHTML = notas.sort((a, b) => b.criadoEm - a.criadoEm).map((p) => { const n = p.nfce; return `<div class="cl"><div class="n"><b>${n.numero ? `NFC-e ${esc(n.numero)}` : "Pagamento"} · ${brl(p.total)}</b><small>${esc(rot[n.status] || n.status)}${n.ambiente === "homologacao" ? " · teste" : ""}${n.erro ? ` · ${esc(n.erro)}` : ""}${n.erroCancelamento ? ` · não cancelou: ${esc(n.erroCancelamento)}` : ""}</small></div>
-      <div class="v">${n.status === "erro" ? `<button class="btn ghost sm" data-nre="${esc(p.id)}">Tentar de novo</button>` : ""}${n.status === "autorizado" ? `<button class="btn ghost sm" data-ncx="${esc(p.id)}">Cancelar nota</button>` : ""}</div></div>`; }).join("") || `<p class="vazio">Nenhuma nota hoje.</p>`;
-    $$("[data-nre]", el).forEach((b) => (b.onclick = () => { const p = D.pagamentos.find((x) => x.id === b.dataset.nre); store.salvar("pagamentos", p.id, { nfce: { ...p.nfce, status: "pendente", erro: "", tentativas: 0, proxTentativa: 0 } }).then(() => toast("Vai tentar de novo")).catch(erro); }));
+      <div class="v">${n.status === "erro" ? `<button class="btn ghost sm" data-nre="${esc(p.id)}">Tentar de novo</button>` : ""}${n.status === "autorizado" ? `<button class="btn ghost sm" data-ncx="${esc(p.id)}">Cancelar nota</button>` : ""}</div></div>`; }).join("") || `<p class="vazio">${quando === "hoje" ? "Nenhuma nota hoje." : "Nenhuma nota neste período."}</p>`;
+    $$("[data-nre]", el).forEach((b) => (b.onclick = () => { const p = todos.find((x) => x.id === b.dataset.nre); store.salvar("pagamentos", p.id, { nfce: { ...p.nfce, status: "pendente", erro: "", tentativas: 0, proxTentativa: 0 } }).then(() => { toast("Vai tentar de novo"); if (quando !== "hoje") { cacheNf = null; setTimeout(desenharNotas, 1500); } }).catch(erro); }));
     $$("[data-ncx]", el).forEach((b) => (b.onclick = () => {
-      const p = D.pagamentos.find((x) => x.id === b.dataset.ncx);
+      const p = todos.find((x) => x.id === b.dataset.ncx);
       const motivo = (prompt("Motivo do cancelamento (mínimo 15 letras):", "Venda cancelada a pedido do cliente") || "").trim();
       if (!motivo) return;
       if (motivo.length < 15) return toast("O motivo precisa ter pelo menos 15 letras.");
-      store.salvar("pagamentos", p.id, { nfce: { ...p.nfce, status: "cancelar", cancelarMotivo: motivo, erroCancelamento: "" } }).then(() => toast("Cancelando a nota…")).catch(erro);
+      store.salvar("pagamentos", p.id, { nfce: { ...p.nfce, status: "cancelar", cancelarMotivo: motivo, erroCancelamento: "" } }).then(() => { toast("Cancelando a nota…"); if (quando !== "hoje") { cacheNf = null; setTimeout(desenharNotas, 1500); } }).catch(erro);
     }));
+    };
+    desenharNotas();
     $("#salvarFiscal", el).onclick = () => {
       const v = (id) => $("#" + id, el).value.trim(), dig = (id) => v(id).replace(/\D/g, "");
       store.salvar("config", "fiscal", {
